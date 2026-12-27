@@ -85,6 +85,15 @@ jobs:
             echo "Release x64-$version already exists; nothing to build."
             skip=true
           fi
+          # Upstream notes become the release body, so fetch them before the ~35 minute build.
+          upstream_notes="$RUNNER_TEMP/upstream-release-notes.md"
+          if [[ "$skip" != true ]]; then
+            if ! gh release view "$tag" --repo deepseek-ai/deepseek-harness --json body --jq .body > "$upstream_notes" \
+              || ! grep -q '[^[:space:]]' "$upstream_notes"; then
+              echo "::error::Upstream release $tag has no notes yet; the next scheduled run retries"
+              exit 1
+            fi
+          fi
           {
             echo "tag=$tag"
             echo "version=$version"
@@ -168,10 +177,18 @@ jobs:
           fi
           # The sidecar must name the basename, not the runner's build path, so `shasum -c` works after download.
           (cd "$(dirname "$dmg")" && shasum -a 256 "$(basename "$dmg")") > "$dmg.sha256"
+          upstream_notes="$RUNNER_TEMP/upstream-release-notes.md"
+          notes="$RUNNER_TEMP/release-notes.md"
+          {
+            # Drop the @ from mentions so the copied notes do not @mention upstream contributors on this repository.
+            perl -pe 's{(?<![A-Za-z0-9_./@])@(?=[A-Za-z0-9][A-Za-z0-9-]*(?![A-Za-z0-9_/-]))}{}g' "$upstream_notes"
+            printf '\n---\n\n'
+            printf '%s\n' "Unsigned macOS x64 build of upstream [${{ steps.pick.outputs.tag }}](https://github.com/deepseek-ai/deepseek-harness/tree/${{ steps.pick.outputs.tag }}). Built by GitHub Actions on a \`macos-15-intel\` runner; ad-hoc signed and not notarized, so Gatekeeper blocks the first launch: \`xattr -dr com.apple.quarantine \"/Applications/DeepSeek Harness.app\"\`. The packaged-runtime smoke test may fail on a cold runner (LibreOffice conversion timeout) without affecting the DMG. Computer Use helpers are not staged because they require Developer ID and notary credentials."
+          } > "$notes"
           gh release create "x64-${{ steps.pick.outputs.version }}" "$dmg" "$dmg.sha256" \
             --repo "$GITHUB_REPOSITORY" \
             --title "DSH Desktop x64 ${{ steps.pick.outputs.version }} (unsigned)" \
-            --notes "Unsigned macOS x64 build of upstream [${{ steps.pick.outputs.tag }}](https://github.com/deepseek-ai/deepseek-harness/tree/${{ steps.pick.outputs.tag }}). Built by GitHub Actions on a \`macos-15-intel\` runner; ad-hoc signed and not notarized, so Gatekeeper blocks the first launch: \`xattr -dr com.apple.quarantine \"/Applications/DeepSeek Harness.app\"\`. The packaged-runtime smoke test may fail on a cold runner (LibreOffice conversion timeout) without affecting the DMG. Computer Use helpers are not staged because they require Developer ID and notary credentials."
+            --notes-file "$notes"
           echo "Published x64-${{ steps.pick.outputs.version }}" >> "$GITHUB_STEP_SUMMARY"
       - name: Upload packaging diagnostics
         if: always() && steps.pick.outputs.skip != 'true'
