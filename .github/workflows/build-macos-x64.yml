@@ -6,7 +6,7 @@ name: Build macOS x64 desktop (unsigned)
 
 on:
   schedule:
-    - cron: '0 */6 * * *'
+    - cron: '*/30 * * * *'
   workflow_dispatch:
     inputs:
       tag:
@@ -16,21 +16,22 @@ on:
         required: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: dsh-x64
   cancel-in-progress: false
 
 jobs:
-  build:
-    runs-on: macos-15-intel
-    timeout-minutes: 180
-    env:
-      DSH_DESKTOP_TARGET_PLATFORM: darwin
-      DSH_DESKTOP_TARGET_ARCH: x64
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.pick.outputs.tag }}
+      version: ${{ steps.pick.outputs.version }}
+      build: ${{ steps.pick.outputs.build }}
     steps:
-      - name: Select upstream tag
+      - name: Select upstream release
         id: pick
         env:
           GH_TOKEN: ${{ github.token }}
@@ -80,45 +81,67 @@ jobs:
             echo "::error::Expected a dsh-v* tag, got '$tag'"
             exit 1
           fi
-          skip=false
+          build=true
           if gh release view "x64-$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release x64-$version already exists; nothing to build."
-            skip=true
+            build=false
           fi
-          # Upstream notes become the release body, so fetch them before the ~35 minute build.
-          upstream_notes="$RUNNER_TEMP/upstream-release-notes.md"
-          if [[ "$skip" != true ]]; then
+          if [[ "$build" == true ]]; then
+            upstream_notes="$RUNNER_TEMP/upstream-release-notes.md"
             if ! gh release view "$tag" --repo deepseek-ai/deepseek-harness --json body --jq .body > "$upstream_notes" \
               || ! grep -q '[^[:space:]]' "$upstream_notes"; then
-              echo "::error::Upstream release $tag has no notes yet; the next scheduled run retries"
-              exit 1
+              if [[ -n "${REQUESTED:-}" ]]; then
+                echo "::error::Upstream release $tag has no notes yet"
+                exit 1
+              fi
+              echo "Upstream release $tag has no notes yet; the next scheduled run retries."
+              build=false
             fi
           fi
           {
             echo "tag=$tag"
             echo "version=$version"
-            echo "skip=$skip"
+            echo "build=$build"
           } >> "$GITHUB_OUTPUT"
-          echo "Selected $tag; version $version; skip=$skip" >> "$GITHUB_STEP_SUMMARY"
+          echo "Selected $tag; version $version; build=$build" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: macos-15-intel
+    timeout-minutes: 180
+    permissions:
+      contents: write
+    env:
+      DSH_DESKTOP_TARGET_PLATFORM: darwin
+      DSH_DESKTOP_TARGET_ARCH: x64
+    steps:
       - uses: actions/checkout@v7.0.1
-        if: steps.pick.outputs.skip != 'true'
         with:
           repository: deepseek-ai/deepseek-harness
-          ref: ${{ steps.pick.outputs.tag }}
+          ref: ${{ needs.check.outputs.tag }}
           path: src
           persist-credentials: false
+      - name: Fetch upstream release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          upstream_notes="$RUNNER_TEMP/upstream-release-notes.md"
+          gh release view "${{ needs.check.outputs.tag }}" --repo deepseek-ai/deepseek-harness --json body --jq .body > "$upstream_notes"
+          if ! grep -q '[^[:space:]]' "$upstream_notes"; then
+            echo "::error::Upstream release ${{ needs.check.outputs.tag }} has no notes"
+            exit 1
+          fi
       - uses: pnpm/action-setup@v5.0.0
-        if: steps.pick.outputs.skip != 'true'
         with:
           package_json_file: src/package.json
           dest: ${{ runner.temp }}/setup-pnpm-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/setup-node@v7.0.0
-        if: steps.pick.outputs.skip != 'true'
         with:
           node-version: '24'
       - name: Build unsigned installers
         id: build
-        if: steps.pick.outputs.skip != 'true'
         # Packaging builds the DMG before its packaged-runtime smoke test, and that smoke test can
         # exceed LibreOffice's internal conversion timeout on a cold runner. A failure that still
         # leaves a DMG is therefore acceptable; one that leaves nothing is retried once and then fails.
@@ -155,7 +178,6 @@ jobs:
           done
           exit 1
       - name: Require an installer
-        if: steps.pick.outputs.skip != 'true'
         run: |
           dmg=$(find src/apps/desktop/.desktop-build/targets/mac-x64/unsigned-artifacts -maxdepth 1 -name '*.dmg' -print -quit 2>/dev/null || true)
           if [[ -z "$dmg" ]]; then
@@ -164,7 +186,6 @@ jobs:
           fi
           echo "Installer: $dmg" >> "$GITHUB_STEP_SUMMARY"
       - name: Publish release asset
-        if: steps.pick.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -183,15 +204,15 @@ jobs:
             # Drop the @ from mentions so the copied notes do not @mention upstream contributors on this repository.
             perl -pe 's{(?<![A-Za-z0-9_./@])@(?=[A-Za-z0-9][A-Za-z0-9-]*(?![A-Za-z0-9_/-]))}{}g' "$upstream_notes"
             printf '\n---\n\n'
-            printf '%s\n' "Unsigned macOS x64 build of upstream [${{ steps.pick.outputs.tag }}](https://github.com/deepseek-ai/deepseek-harness/tree/${{ steps.pick.outputs.tag }}). Built by GitHub Actions on a \`macos-15-intel\` runner; ad-hoc signed and not notarized, so Gatekeeper blocks the first launch: \`xattr -dr com.apple.quarantine \"/Applications/DeepSeek Harness.app\"\`. The packaged-runtime smoke test may fail on a cold runner (LibreOffice conversion timeout) without affecting the DMG. Computer Use helpers are not staged because they require Developer ID and notary credentials."
+            printf '%s\n' "Unsigned macOS x64 build of upstream [${{ needs.check.outputs.tag }}](https://github.com/deepseek-ai/deepseek-harness/tree/${{ needs.check.outputs.tag }}). Built by GitHub Actions on a \`macos-15-intel\` runner; ad-hoc signed and not notarized, so Gatekeeper blocks the first launch: \`xattr -dr com.apple.quarantine \"/Applications/DeepSeek Harness.app\"\`. The packaged-runtime smoke test may fail on a cold runner (LibreOffice conversion timeout) without affecting the DMG. Computer Use helpers are not staged because they require Developer ID and notary credentials."
           } > "$notes"
-          gh release create "x64-${{ steps.pick.outputs.version }}" "$dmg" "$dmg.sha256" \
+          gh release create "x64-${{ needs.check.outputs.version }}" "$dmg" "$dmg.sha256" \
             --repo "$GITHUB_REPOSITORY" \
-            --title "DSH Desktop x64 ${{ steps.pick.outputs.version }} (unsigned)" \
+            --title "DSH Desktop x64 ${{ needs.check.outputs.version }} (unsigned)" \
             --notes-file "$notes"
-          echo "Published x64-${{ steps.pick.outputs.version }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Published x64-${{ needs.check.outputs.version }}" >> "$GITHUB_STEP_SUMMARY"
       - name: Upload packaging diagnostics
-        if: always() && steps.pick.outputs.skip != 'true'
+        if: always()
         continue-on-error: true
         uses: actions/upload-artifact@v7.0.1
         with:
