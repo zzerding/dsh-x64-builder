@@ -1,8 +1,9 @@
-name: Build macOS x64 desktop (unsigned)
+name: Build macOS x64 desktop (self-signed)
 
 # Upstream ships an official Intel channel, but its fixed dmg lags the Apple Silicon
 # build by weeks. This workflow rebuilds the newest upstream dsh-v* tag on a
-# GitHub-hosted Intel runner and publishes the unsigned DMG as a release asset.
+# GitHub-hosted Intel runner, re-signs the DMG with a local self-signed certificate,
+# and publishes it as a release asset.
 
 on:
   schedule:
@@ -185,6 +186,57 @@ jobs:
             exit 1
           fi
           echo "Installer: $dmg" >> "$GITHUB_STEP_SUMMARY"
+      - name: Re-sign installer with local certificate
+        env:
+          CERT_P12_B64: ${{ secrets.MACOS_SELF_SIGNED_P12 }}
+          CERT_P12_PASSWORD: ${{ secrets.MACOS_SELF_SIGNED_P12_PASSWORD }}
+          SIGN_IDENTITY: DSH Local Code Signing
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/selfsign"
+          mkdir -p "$work"
+          keychain="$work/signing.keychain-db"
+          keychain_password="$(openssl rand -hex 24)"
+          original_keychains="$(security list-keychains -d user | tr -d '"')"
+          mount="$work/mnt"
+          cleanup() {
+            hdiutil detach "$mount" >/dev/null 2>&1 || true
+            security list-keychains -d user -s $original_keychains >/dev/null 2>&1 || true
+            security delete-keychain "$keychain" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          printf '%s' "$CERT_P12_B64" | base64 --decode > "$work/cert.p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security import "$work/cert.p12" -k "$keychain" -P "$CERT_P12_PASSWORD" -T /usr/bin/codesign -T /usr/bin/productbuild >/dev/null
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" $original_keychains >/dev/null
+
+          dmg="$(find src/apps/desktop/.desktop-build/targets/mac-x64/unsigned-artifacts -maxdepth 1 -name '*.dmg' -print -quit)"
+          mkdir -p "$mount" "$work/stage"
+          hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mount" >/dev/null
+          app="$(find "$mount" -maxdepth 1 -name '*.app' -print -quit)"
+          test -n "$app"
+          ditto "$app" "$work/stage/$(basename "$app")"
+          hdiutil detach "$mount" >/dev/null
+
+          app="$work/stage/$(basename "$app")"
+          codesign --force --deep --sign "$SIGN_IDENTITY" --keychain "$keychain" \
+            --options runtime --preserve-metadata=entitlements,flags,runtime "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+
+          ln -s /Applications "$work/stage/Applications"
+          out="$work/$(basename "$dmg")"
+          hdiutil create -volname "DeepSeek Harness" -srcfolder "$work/stage" \
+            -ov -format UDZO "$out" >/dev/null
+          codesign --force --sign "$SIGN_IDENTITY" --keychain "$keychain" "$out"
+          codesign --verify --strict --verbose=2 "$out"
+
+          signed="$(dirname "$dmg")/$(basename "$dmg" -unsigned.dmg)-selfsigned.dmg"
+          cp "$out" "$signed"
+          rm -f "$dmg"
       - name: Publish release asset
         env:
           GH_TOKEN: ${{ github.token }}
@@ -204,11 +256,11 @@ jobs:
             # Drop the @ from mentions so the copied notes do not @mention upstream contributors on this repository.
             perl -pe 's{(?<![A-Za-z0-9_./@])@(?=[A-Za-z0-9][A-Za-z0-9-]*(?![A-Za-z0-9_/-]))}{}g' "$upstream_notes"
             printf '\n---\n\n'
-            printf '%s\n' "Unsigned macOS x64 build of upstream [${{ needs.check.outputs.tag }}](https://github.com/deepseek-ai/deepseek-harness/tree/${{ needs.check.outputs.tag }}). Built by GitHub Actions on a \`macos-15-intel\` runner; ad-hoc signed and not notarized, so Gatekeeper blocks the first launch: \`xattr -dr com.apple.quarantine \"/Applications/DeepSeek Harness.app\"\`. The packaged-runtime smoke test may fail on a cold runner (LibreOffice conversion timeout) without affecting the DMG. Computer Use helpers are not staged because they require Developer ID and notary credentials."
+            printf '%s\n' "Self-signed macOS x64 build of upstream [${{ needs.check.outputs.tag }}](https://github.com/deepseek-ai/deepseek-harness/tree/${{ needs.check.outputs.tag }}). Built by GitHub Actions on a `macos-15-intel` runner; signed with a local self-signed certificate and not notarized, so Gatekeeper still blocks the first launch on machines that have not trusted the certificate: `xattr -dr com.apple.quarantine \"/Applications/DeepSeek Harness.app\"`. The packaged-runtime smoke test may fail on a cold runner (LibreOffice conversion timeout) without affecting the DMG. Computer Use helpers are not staged because they require Developer ID and notary credentials."
           } > "$notes"
           gh release create "x64-${{ needs.check.outputs.version }}" "$dmg" "$dmg.sha256" \
             --repo "$GITHUB_REPOSITORY" \
-            --title "DSH Desktop x64 ${{ needs.check.outputs.version }} (unsigned)" \
+            --title "DSH Desktop x64 ${{ needs.check.outputs.version }} (self-signed)" \
             --notes-file "$notes"
           echo "Published x64-${{ needs.check.outputs.version }}" >> "$GITHUB_STEP_SUMMARY"
       - name: Upload packaging diagnostics
