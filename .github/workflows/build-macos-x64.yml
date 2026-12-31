@@ -158,7 +158,7 @@ jobs:
           artifacts=apps/desktop/.desktop-build/targets/mac-x64/unsigned-artifacts
           pnpm install --frozen-lockfile
           version=$(node -p "require('./apps/desktop/package.json').version")
-          for attempt in 1 2; do
+          for attempt in 1 2 3; do
             if pnpm run package:desktop:mac:x64 --unsigned --build-version "$version"; then
               exit 0
             fi
@@ -172,8 +172,8 @@ jobs:
               tail -n 30 "${journal}events.jsonl"
               echo "::endgroup::"
             fi
-            if [[ "$attempt" == 1 ]]; then
-              echo "::warning::Packaging produced no DMG; retrying once"
+            if [[ "$attempt" -lt 3 ]]; then
+              echo "::warning::Packaging produced no DMG; retrying (attempt $((attempt + 1)) of 3)"
               sleep 30
             fi
           done
